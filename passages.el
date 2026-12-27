@@ -1032,7 +1032,7 @@ Displayed as: ● Pxx [content] (with Pxx rendered via overlay)."
 
     ;; Hide the metadata part ⟦file|location⟧
     (when (and meta-start meta-end)
-      (let ((meta-ov (make-overlay (1- meta-start) meta-end)))
+      (let ((meta-ov (make-overlay meta-start meta-end)))
         (overlay-put meta-ov 'invisible t)
         (overlay-put meta-ov 'passages-overlay t)
         (overlay-put meta-ov 'evaporate t)))))
@@ -1193,25 +1193,6 @@ EXCERPT is a plist as returned by `passages--find-excerpts-in-region'."
     (when (> (length body-text) 0)
       (substring body-text 0 (min 30 (length body-text))))))
 
-(defun passages--insertion-pos-before-excerpt (excerpt)
-  "Find the start of the note area before EXCERPT.
-Searches backward from the marker for the nearest boundary
-\(separator, heading, or header keyword) and returns the position
-just after that boundary and any trailing blank lines."
-  (let ((marker-start (plist-get excerpt :marker-start)))
-    (save-excursion
-      (goto-char marker-start)
-      (if (re-search-backward
-           "^\\([ \t]*-----+[ \t]*$\\|\\*+ \\|#\\+\\)" nil t)
-          (progn
-            (forward-line 1)
-            ;; Skip blank lines after boundary
-            (while (and (< (point) marker-start)
-                        (looking-at "^[ \t]*$"))
-              (forward-line 1))
-            (point))
-        marker-start))))
-
 (defun passages--find-epub-buffer (file-name)
   "Find an open EPUB buffer for FILE-NAME."
   (catch 'found-buf
@@ -1300,7 +1281,10 @@ existing excerpt sorts after the new one."
                       (throw 'found exc))))
                 nil)))
         (if insertion-excerpt
-            (passages--insertion-pos-before-excerpt insertion-excerpt)
+            ;; Notes above the next marker still belong to the preceding passage.
+            (save-excursion
+              (goto-char (plist-get insertion-excerpt :marker-start))
+              (line-beginning-position))
           (point-max))))))
 
 ;;; Duplicate detection
@@ -1720,90 +1704,35 @@ Returns the parsed value, or LOCATION-STR unchanged on failure."
 ;;; Excerpt management
 
 (defun passages--excerpt-region-at-point ()
-  "Return (BEG END MARKER-POS) of the full excerpt unit at point, or nil.
-An excerpt unit is: ● [content] + [user notes below]."
+  "Return (BEG END PREVIEW) for the current passage and its notes.
+A new marker ends the previous passage even if its metadata is incomplete."
   (save-excursion
-    (let ((orig (point))
-          marker-pos)
-      ;; Step 1: Find the ● marker that owns point.
-      ;; Search backward for marker or separator.
-      (beginning-of-line)
-      (cond
-       ((looking-at "^[ \t]*● ")
-        (setq marker-pos (point)))
-       ((re-search-backward "^[ \t]*\\(● \\|-----+\\)" nil t)
-        (beginning-of-line)
-        (if (looking-at "^[ \t]*● ")
-            (setq marker-pos (point))
-          (goto-char orig)
-          (when (re-search-forward "^[ \t]*● " nil t)
-            (beginning-of-line)
-            (setq marker-pos (point)))))
-       (t
-        (goto-char orig)
-        (when (re-search-forward "^[ \t]*● " nil t)
-          (beginning-of-line)
-          (setq marker-pos (point)))))
-
-      ;; Step 2: Compute deletion region from marker.
-      (when marker-pos
-        (goto-char marker-pos)
-        (let* ((region-start
-                (passages--insertion-pos-before-excerpt
-                 (list :marker-start marker-pos)))
-               (region-end
-                (save-excursion
-                  (goto-char marker-pos)
-                  (forward-line 1)
-                  (if (re-search-forward "^[ \t]*-----+[ \t]*$" nil t)
-                      (progn
-                        (goto-char (match-end 0))
-                        (while (and (not (eobp)) (looking-at "^[ \t]*$"))
-                          (forward-line 1))
-                        (point))
-                    (point-max)))))
-          (list region-start region-end marker-pos))))))
+    (end-of-line)
+    (let ((marker "^[ \t]*● "))
+      (when (re-search-backward marker nil t)
+        (let* ((beg (point))
+               (end (progn
+                      (end-of-line)
+                      (if (re-search-forward marker nil t)
+                          (match-beginning 0)
+                        (point-max))))
+               (excerpt (car (passages--find-excerpts-in-region beg end))))
+          (when excerpt
+            (list beg end (or (passages--extract-anchor-from-excerpt excerpt)
+                              (format "p.%d" (plist-get excerpt :page))))))))))
 
 ;;;###autoload
 (defun passages-delete-at-point ()
-  "Delete the excerpt at point, including user notes, marker, body, and separator."
+  "Delete the current passage and the notes below it."
   (interactive)
   (unless (derived-mode-p 'org-mode)
     (user-error "Must be in org-mode buffer"))
   (let ((region (passages--excerpt-region-at-point)))
     (unless region
       (user-error "No passage found at point"))
-    (let* ((region-start (nth 0 region))
-           (region-end (nth 1 region))
-           (marker-pos (nth 2 region))
-           (preview (save-excursion
-                      (goto-char marker-pos)
-                      (forward-line 1)
-                      (string-trim
-                       (buffer-substring-no-properties
-                        (point)
-                        (min (+ (point) 60) (line-end-position)))))))
-      (when (y-or-n-p (format "Delete passage: \"%s...\"? " preview))
-        ;; Expand region-start to include blank lines before notes area
-        (save-excursion
-          (goto-char region-start)
-          (while (and (> (point) (point-min))
-                      (save-excursion
-                        (forward-line -1)
-                        (looking-at "^[ \t]*$")))
-            (forward-line -1)
-            (setq region-start (point))))
-        (remove-overlays region-start region-end 'passages-overlay t)
-        (let ((inhibit-read-only t))
-          (delete-region region-start region-end))
-        ;; Clean up multiple consecutive blank lines at deletion point
-        (let ((inhibit-read-only t))
-          (while (and (not (eobp))
-                      (looking-at "^[ \t]*$")
-                      (save-excursion
-                        (forward-line -1)
-                        (looking-at "^[ \t]*$")))
-            (delete-region (point) (progn (forward-line 1) (point)))))
+    (pcase-let ((`(,beg ,end ,preview) region))
+      (when (y-or-n-p (format "Delete passage and notes: \"%s\"? " preview))
+        (delete-region beg end)
         (passages--refresh-overlays)
         (message "Passage deleted")))))
 
